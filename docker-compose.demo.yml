@@ -73,6 +73,7 @@ services:
       MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD in .env}
       MOSTLY_ON_SQL_PASSWORD: ${MOSTLY_ON_SQL_PASSWORD:?Set MOSTLY_ON_SQL_PASSWORD in .env}
       SETUP_SERVERS: sql1 sql2 sql3
+      SHARE_ACCESS: ${SHARE_ACCESS:-filesystem}
     volumes:
       - ./sql:/setup:ro
     depends_on:

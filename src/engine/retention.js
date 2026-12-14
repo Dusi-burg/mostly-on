@@ -14,7 +14,7 @@ import * as health from './health.js';
 import * as P from '../sql/privileged.js';
 import { sqlErrorText } from '../sql/pool.js';
 import { retentionPlan } from './chain.js';
-import { tryAcquire } from './locks.js';
+import { tryAcquire, exclusiveWaiting } from './locks.js';
 import { publish } from '../bus.js';
 import { checkRetention, effectiveRetention, globalRetention, safeRetention } from './retention-rules.js';
 import { log } from '../log.js';
@@ -37,8 +37,9 @@ function filesInUse() {
 
 /**
  * Applies retention to one database.
- * @returns {Promise<{database:string, deleted:object[], kept:number, blocked:string|null, errors:string[], postponed:string[]}>}
+ * @returns {Promise<{database:string, deleted:object[], kept:number, blocked:string|null, errors:string[], postponed:string[], gaveWay:string[]}>}
  *   postponed: files no SQL Server could delete right now (SHARE_ACCESS=sql); they stay 'present' for the next run.
+ *   gaveWay: files not reached because a failover asked for the database; also for the next run.
  */
 const warnedInconsistent = new Set();
 
@@ -58,9 +59,12 @@ function retentionDaysFor(db) {
     return { FULL: safe.full, DIFF: safe.diff, LOG: safe.log };
 }
 
-/** dropped: a database no longer managed because it was dropped on its server; its files go once past retention, newest ones too. */
-export async function applyToDatabase(db, { dryRun = false, dropped = false } = {}) {
-    const result = { database: databases.label(db), databaseId: db.id, deleted: [], kept: 0, blocked: null, errors: [], protected: [], postponed: [] };
+/**
+ * dropped: a database no longer managed because it was dropped on its server; its files go once past retention, newest ones too.
+ * skipServers: ids of servers that did not answer earlier in this run (SHARE_ACCESS=sql); they are not asked again.
+ */
+export async function applyToDatabase(db, { dryRun = false, dropped = false, skipServers = new Set() } = {}) {
+    const result = { database: databases.label(db), databaseId: db.id, deleted: [], kept: 0, blocked: null, errors: [], protected: [], postponed: [], gaveWay: [] };
     const release = tryAcquire(db.id, 'retention');
     if (!release) {
         result.blocked = 'skipped: a failover, reinitialization or new secondary is in progress';
@@ -80,13 +84,18 @@ export async function applyToDatabase(db, { dryRun = false, dropped = false } = 
         result.blocked = plan.blocked;
         result.kept = files.length - plan.deletable.length;
         result.protected = [...plan.protectedIds].map(([id, why]) => ({ id, why }));
-        for (const f of plan.deletable) {
+        for (const [i, f] of plan.deletable.entries()) {
             if (dryRun) {
                 result.deleted.push({ id: f.id, rel_path: f.rel_path, type: f.type });
                 continue;
             }
+            // Deleting through SQL Server takes time, and a failover waits for this lock: stop between files.
+            if (exclusiveWaiting(db.id)) {
+                result.gaveWay = plan.deletable.slice(i).map((x) => x.rel_path);
+                break;
+            }
             try {
-                const outcome = await share.remove(f);
+                const outcome = await share.remove(f, { skip: skipServers });
                 if (outcome === 'postponed') {
                     result.postponed.push(f.rel_path);
                     continue;
@@ -122,8 +131,9 @@ async function purgeMsdbHistory() {
 export async function runAll({ dryRun = false, actor = null } = {}) {
     const results = [];
     const dropped = new Set(databases.listDropped().map((d) => d.id));
+    const skipServers = new Set();
     for (const db of [...databases.list(), ...databases.listDropped()]) {
-        const r = await applyToDatabase(db, { dryRun, dropped: dropped.has(db.id) });
+        const r = await applyToDatabase(db, { dryRun, dropped: dropped.has(db.id), skipServers });
         results.push(r);
         if (!dryRun && r.deleted.length) {
             events.add('info', 'retention', `Retention removed ${r.deleted.length} backup file(s) of ${databases.label(db)}`, {
@@ -138,9 +148,15 @@ export async function runAll({ dryRun = false, actor = null } = {}) {
         }
         for (const e of r.errors) events.add('error', 'retention', `Retention could not delete a file of ${databases.label(db)}: ${e}`, { databaseId: db.id });
         if (r.postponed.length) {
-            events.add('warn', 'retention', `Retention could not delete ${r.postponed.length} expired backup file(s) of ${databases.label(db)} now: no SQL Server that reaches the shared backup folder is available. They are kept and the next run tries again.`, {
+            events.add('warn', 'retention', `Retention could not delete ${r.postponed.length} expired backup file(s) of ${databases.label(db)} now: no SQL Server that sees their folder on the shared backup folder is available. They are kept and the next run tries again.`, {
                 databaseId: db.id,
                 data: { files: r.postponed.slice(0, 50) },
+            });
+        }
+        if (r.gaveWay.length) {
+            events.add('info', 'retention', `Retention left ${r.gaveWay.length} expired backup file(s) of ${databases.label(db)} for its next run: a failover or another operation needed the database.`, {
+                databaseId: db.id,
+                data: { files: r.gaveWay.slice(0, 50) },
             });
         }
     }

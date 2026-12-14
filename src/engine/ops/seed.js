@@ -26,7 +26,7 @@ import { createOperation, runOperation } from '../operations.js';
 import { tryAcquire, holders, BusyError } from '../locks.js';
 import * as forks from '../../store/repos/forks.js';
 import { newestBaseOnLineage, chainGap } from '../chain.js';
-import { restoreFile, fileOnDisk, confirmOnDisk } from '../restore.js';
+import { restoreFile, refreshFileStatus, confirmOnDisk } from '../restore.js';
 import { buildMoves, undoFilePath } from '../restore-plan.js';
 import { checkLive, nudge } from '../restore-loop.js';
 import { restoreCompatibility } from '../../sqlversion.js';
@@ -455,7 +455,7 @@ async function takeFull(ctx, db) {
 async function pickLatest(ctx, db) {
     const inFamily = (f) => !db.family_guid || !f.family_guid || f.family_guid === db.family_guid;
     // Refresh file_status of the candidate bases first, so a FULL deleted by hand is not picked.
-    for (const f of backups.all(db.id)) if (inFamily(f) && (f.type === 'FULL' || f.type === 'DIFF') && f.file_status !== 'deleted') await fileOnDisk(f);
+    await refreshFileStatus(backups.all(db.id).filter((f) => inFamily(f) && (f.type === 'FULL' || f.type === 'DIFF')));
     const files = backups.all(db.id).filter(inFamily);
     const lineage = forks.lineage(db.id);
     const base = newestBaseOnLineage(files, lineage);

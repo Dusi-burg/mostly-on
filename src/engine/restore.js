@@ -13,14 +13,29 @@ import { publish } from '../bus.js';
 /**
  * Checks that a cataloged backup file is on the shared backup folder and keeps
  * file_status in line with what is found. Returns true, false, or 'unknown'
- * when nobody could check (SHARE_ACCESS=sql with no SQL Server reachable):
+ * when nobody could check (SHARE_ACCESS=sql with no SQL Server seeing its folder):
  * then file_status is left alone. `prefer`: the server asked first.
  */
 export async function fileOnDisk(file, { prefer = null } = {}) {
     const exists = await share.exists(file, { prefer });
+    recordFound(file, exists);
+    return exists;
+}
+
+function recordFound(file, exists) {
     if (exists === true && file.file_status === 'missing') backups.markStatus(file.id, 'present');
     if (exists === false && file.file_status === 'present') backups.markStatus(file.id, 'missing');
-    return exists;
+}
+
+/**
+ * fileOnDisk() for every file of `files` that retention has not deleted, before
+ * a restore plan is made from the catalog. With SHARE_ACCESS=sql it lists each
+ * folder once instead of asking about each file.
+ */
+export async function refreshFileStatus(files) {
+    const toCheck = files.filter((f) => f.file_status !== 'deleted');
+    const found = await share.existsAll(toCheck);
+    for (const f of toCheck) recordFound(f, found.get(f.id));
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

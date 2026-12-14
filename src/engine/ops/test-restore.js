@@ -20,7 +20,7 @@ import * as P from '../../sql/privileged.js';
 import * as health from '../health.js';
 import { createOperation, runOperation } from '../operations.js';
 import { latestChain } from '../chain.js';
-import { fileOnDisk, confirmOnDisk } from '../restore.js';
+import { refreshFileStatus, confirmOnDisk } from '../restore.js';
 import { copyMoves, errorNumbers } from '../restore-plan.js';
 import { translatePath } from '../../paths.js';
 import { pathOpts } from '../context.js';
@@ -145,12 +145,12 @@ function steps({ db, target, params }) {
             name: 'plan',
             label: 'Choose the backups to restore',
             run: async (ctx) => {
-                for (const f of familyFiles(db)) if (f.file_status !== 'deleted') fileOnDisk(f);
+                await refreshFileStatus(familyFiles(db));
                 const plan = latestChain({ files: familyFiles(db), lineage: forks.lineage(db.id) });
                 if (plan.problem) throw new Error(plan.problem);
                 const files = [plan.full, plan.diff, ...plan.logs].filter(Boolean);
                 for (const f of files) {
-                    if (!(await confirmOnDisk(f))) throw new Error(`Backup file ${f.rel_path} is missing from the backup share`);
+                    if ((await confirmOnDisk(f)) === false) throw new Error(`Backup file ${f.rel_path} is missing from the backup share`);
                 }
                 const sources = [...new Set(files.map((f) => f.server_id))].map(majorOfServer).filter(Number.isInteger);
                 if (sources.length) {

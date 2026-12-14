@@ -196,7 +196,7 @@ export async function applyAvailableLogs({ db, server, mode = null, operationId 
         const onDisk = await confirmOnDisk(file, { prefer: server.id });
         if (onDisk === false) return result('broken', { ...at, reason: `The next log backup ${file.rel_path} is missing from the backup volume.` });
         // Nobody could look (no SQL Server reaches the shared folder right now): try again later, the file is not "missing".
-        if (onDisk === 'unknown') throw new Error(`Cannot check whether ${file.rel_path} is on the shared backup folder: no SQL Server that reaches it is available right now`);
+        if (onDisk === 'unknown') throw new Error(`Cannot check whether ${file.rel_path} is on the shared backup folder: no SQL Server that sees its folder there is available right now`);
 
         // Kept behind on purpose: wait until the log is as old as the delay (after
         // the on-disk check, so a missing file is still reported right away).

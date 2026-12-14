@@ -24,8 +24,11 @@
         and sys.dm_os_enumerate_filesystem (VIEW SERVER STATE is enough);
       * create_folder and delete_backup_file need xp_create_subdir and
         xp_delete_file, which SQL Server only runs for members of sysadmin, even
-        inside a signed procedure. These two, and only these two, are signed with a
-        second certificate, mostly_on_files, whose login is a member of sysadmin.
+        inside a signed procedure. With ShareAccess "sql", and only then, these
+        two, and only these two, are signed with a second certificate,
+        mostly_on_files, whose login is a member of sysadmin. With "filesystem"
+        (the default) that certificate and login do not exist (running this script
+        removes them if they did), and these two procedures cannot do anything.
         They take a path relative to the shared backup folder in the exact form
         Mostly-On uses (<folder>/<FULL|DIFF|LOG|DIVERGED>[/<file>.bak|.trn]),
         with a fixed set of characters, build the full path themselves, and call
@@ -44,7 +47,9 @@
     To run the template with sqlcmd instead:
       sqlcmd -S <server> -E -b -i mostly-on-helpers.sql -v ServiceLogin="mostly_on"
              BackupRoot="/var/opt/mssql/backup" StandbyRoot="default" FallbackOwner="sa"
-      (StandbyRoot "default" means the server's default data folder.)
+             ShareAccess="filesystem"
+      (StandbyRoot "default" means the server's default data folder. ShareAccess is
+      Mostly-On's SHARE_ACCESS setting: "filesystem" or "sql".)
 */
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
@@ -66,6 +71,10 @@ IF (SUSER_SID(ISNULL(NULLIF(N'$(FallbackOwner)', N''), N'sa'))=SUSER_SID(N'$(Ser
 END;
 IF (N'$(BackupRoot)' NOT LIKE N'/%' AND N'$(BackupRoot)' NOT LIKE N'[A-Za-z]:\%' AND N'$(BackupRoot)' NOT LIKE N'\\%') BEGIN;
     RAISERROR(N'BackupRoot must be an absolute path, as this SQL Server sees the shared backup folder.', 16, 1);
+    SET NOEXEC ON;
+END;
+IF (N'$(ShareAccess)' NOT IN (N'filesystem', N'sql')) BEGIN;
+    RAISERROR(N'ShareAccess must be filesystem or sql, like the SHARE_ACCESS setting of Mostly-On.', 16, 1);
     SET NOEXEC ON;
 END;
 GO
@@ -816,7 +825,9 @@ GO
 -- Paths are relative to the shared backup folder (see share_path). A relative
 -- path in another form is refused with error 50060.
 
--- Whether a backup file is there, and its size.
+-- Whether a backup file is there, and whether its folder is. No file in a folder
+-- that is not there either says nothing about the file: this server may have lost
+-- the share (an unmounted mount point is an empty folder).
 CREATE PROCEDURE mostly_on.file_info
     @rel                nvarchar(400)
 AS
@@ -829,23 +840,15 @@ IF (@path IS NULL) BEGIN;
     THROW 50060, @refused, 1;
 END;
 
-DECLARE @exists bit=0, @is_directory bit=0, @size bigint=NULL;
-DECLARE @name nvarchar(400)=RIGHT(@rel, CHARINDEX(N'/', REVERSE(@rel))-1);
+DECLARE @folder nvarchar(400)=LEFT(@path, LEN(@path)-CHARINDEX(N'/', REVERSE(@rel)));
 
-SELECT @exists=f.file_exists, @is_directory=f.file_is_a_directory
-FROM sys.dm_os_file_exists(@path) AS f;
-
-IF (@exists=1)
-    SELECT @size=e.size_in_bytes
-    FROM sys.dm_os_enumerate_filesystem(LEFT(@path, LEN(@path)-LEN(@name)-1), @name) AS e
-    WHERE e.level=0
-      AND e.is_directory=0;
-
-SELECT CONVERT(bit, CASE WHEN @exists=1 AND @is_directory=0 THEN 1 ELSE 0 END) AS file_exists, @size AS size_bytes;
+SELECT CONVERT(bit, CASE WHEN EXISTS (SELECT NULL FROM sys.dm_os_file_exists(@path) AS f WHERE f.file_exists=1 AND f.file_is_a_directory=0) THEN 1 ELSE 0 END) AS file_exists,
+       CONVERT(bit, CASE WHEN EXISTS (SELECT NULL FROM sys.dm_os_file_exists(@folder) AS f WHERE f.file_is_a_directory=1) THEN 1 ELSE 0 END) AS folder_exists;
 
 GO
 
--- The files and folders in one backup folder (<folder>/<type>); none if it does not exist.
+-- The files and folders in one backup folder (<folder>/<type>). Error 50066 if
+-- it is not there: this server may have lost the share, so that is not "empty".
 CREATE PROCEDURE mostly_on.list_folder
     @rel                nvarchar(400)
 AS
@@ -859,8 +862,8 @@ IF (@path IS NULL) BEGIN;
 END;
 
 IF (NOT EXISTS (SELECT NULL FROM sys.dm_os_file_exists(@path) AS f WHERE f.file_is_a_directory=1)) BEGIN;
-    SELECT CONVERT(nvarchar(256), NULL) AS name, CONVERT(bit, NULL) AS is_directory, CONVERT(bigint, NULL) AS size_bytes WHERE 1=0;
-    RETURN;
+    DECLARE @absent nvarchar(2048)=N'This SQL Server does not see the folder '+@path+N'.';
+    THROW 50066, @absent, 1;
 END;
 
 -- sys.dm_os_enumerate_filesystem walks subfolders too (and follows links): only the first level is returned.
@@ -883,8 +886,8 @@ SELECT @root AS backup_root, CONVERT(bit, ISNULL((SELECT f.file_is_a_directory F
 GO
 
 -- Creates a backup folder (<folder>/<type>) and its parent if needed. Running
--- it again is harmless. Signed with mostly_on_files (sysadmin, for
--- xp_create_subdir): the checks of share_path are written out here on purpose,
+-- it again is harmless. With ShareAccess "sql", signed with mostly_on_files
+-- (sysadmin, for xp_create_subdir): the checks of share_path are written out here on purpose,
 -- so this procedure calls no other module, and there is no dynamic SQL.
 CREATE PROCEDURE mostly_on.create_folder
     @rel                nvarchar(400)
@@ -930,8 +933,9 @@ SELECT @path AS path;
 GO
 
 -- Deletes one backup file (<folder>/<type>/<file>.bak or .trn). Returns
--- outcome 'deleted', or 'missing' if it was not there. Signed with
--- mostly_on_files (sysadmin, for xp_delete_file): like create_folder, the
+-- outcome 'deleted', 'missing' if it was not there, or 'no_folder' if its folder
+-- is not there either (this server may have lost the share). With ShareAccess
+-- "sql", signed with mostly_on_files (sysadmin, for xp_delete_file): like create_folder, the
 -- checks are written out here, with no call to another module and no dynamic
 -- SQL. xp_delete_file with file type 0 refuses any file that is not a SQL
 -- Server backup.
@@ -964,12 +968,13 @@ DECLARE @root nvarchar(400)=(SELECT s.backup_root FROM mostly_on.settings AS s);
 DECLARE @sep nchar(1)=CASE WHEN LEFT(@root, 1)=N'/' THEN N'/' ELSE N'\' END;
 WHILE (RIGHT(@root, 1) IN (N'/', N'\') AND LEN(@root)>1) SET @root=LEFT(@root, LEN(@root)-1);
 
-DECLARE @path nvarchar(800)=CASE WHEN @root=N'/' THEN N'' ELSE @root END+@sep+@folder+@sep+@type+@sep+@name;
+DECLARE @dir nvarchar(800)=CASE WHEN @root=N'/' THEN N'' ELSE @root END+@sep+@folder+@sep+@type;
+DECLARE @path nvarchar(800)=@dir+@sep+@name;
 IF (LEN(@path)>400) THROW 50060, N'Mostly-On refused a backup file path: it is too long.', 1;
 
 -- xp_delete_file returns 1 both for a missing file and for one it would not delete: look first and after.
 IF (NOT EXISTS (SELECT NULL FROM sys.dm_os_file_exists(@path) AS f WHERE f.file_exists=1 AND f.file_is_a_directory=0)) BEGIN;
-    SELECT 'missing' AS outcome;
+    SELECT CASE WHEN EXISTS (SELECT NULL FROM sys.dm_os_file_exists(@dir) AS f WHERE f.file_is_a_directory=1) THEN 'missing' ELSE 'no_folder' END AS outcome;
     RETURN;
 END;
 
@@ -1010,23 +1015,25 @@ ALTER CERTIFICATE mostly_on_signing REMOVE PRIVATE KEY;
 
 GO
 
--- A second certificate, only for create_folder and delete_backup_file:
--- xp_create_subdir and xp_delete_file check membership of sysadmin, not a
+-- A second certificate, only with ShareAccess "sql" and only for create_folder and
+-- delete_backup_file (the old one was dropped above either way): xp_create_subdir and xp_delete_file check membership of sysadmin, not a
 -- permission, so CONTROL SERVER is not enough. Same rules: its private key is
 -- removed right after, and nothing else can be signed with it. Changing either
 -- procedure (ALTER) drops its signature.
-DECLARE @password nvarchar(128)=CONVERT(nvarchar(36), NEWID())+N'-Mf!'+CONVERT(nvarchar(36), NEWID());
-DECLARE @sql nvarchar(max)=N'CREATE CERTIFICATE mostly_on_files ENCRYPTION BY PASSWORD='+QUOTENAME(@password, N'''')
-    +N' WITH SUBJECT=N''Mostly-On shared backup folder procedures'', EXPIRY_DATE=''2099-12-31'';';
-EXECUTE sys.sp_executesql @sql;
+IF (N'$(ShareAccess)'=N'sql') BEGIN;
+    DECLARE @password nvarchar(128)=CONVERT(nvarchar(36), NEWID())+N'-Mf!'+CONVERT(nvarchar(36), NEWID());
+    DECLARE @sql nvarchar(max)=N'CREATE CERTIFICATE mostly_on_files ENCRYPTION BY PASSWORD='+QUOTENAME(@password, N'''')
+        +N' WITH SUBJECT=N''Mostly-On shared backup folder procedures'', EXPIRY_DATE=''2099-12-31'';';
+    EXECUTE sys.sp_executesql @sql;
 
-SET @sql=N'ADD SIGNATURE TO mostly_on.create_folder BY CERTIFICATE mostly_on_files WITH PASSWORD='+QUOTENAME(@password, N'''')+N';'
-    +N'ADD SIGNATURE TO mostly_on.delete_backup_file BY CERTIFICATE mostly_on_files WITH PASSWORD='+QUOTENAME(@password, N'''')+N';';
-EXECUTE sys.sp_executesql @sql;
+    SET @sql=N'ADD SIGNATURE TO mostly_on.create_folder BY CERTIFICATE mostly_on_files WITH PASSWORD='+QUOTENAME(@password, N'''')+N';'
+        +N'ADD SIGNATURE TO mostly_on.delete_backup_file BY CERTIFICATE mostly_on_files WITH PASSWORD='+QUOTENAME(@password, N'''')+N';';
+    EXECUTE sys.sp_executesql @sql;
 
-CREATE LOGIN mostly_on_files FROM CERTIFICATE mostly_on_files;
-ALTER SERVER ROLE sysadmin ADD MEMBER mostly_on_files;
-ALTER CERTIFICATE mostly_on_files REMOVE PRIVATE KEY;
+    CREATE LOGIN mostly_on_files FROM CERTIFICATE mostly_on_files;
+    ALTER SERVER ROLE sysadmin ADD MEMBER mostly_on_files;
+    ALTER CERTIFICATE mostly_on_files REMOVE PRIVATE KEY;
+END;
 
 GO
 

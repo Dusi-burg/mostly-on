@@ -11,8 +11,9 @@ import * as databases from '../../src/store/repos/databases.js';
 import * as backups from '../../src/store/repos/backups.js';
 import * as sqlShare from '../../src/share/sql.js';
 import { setEngineConfig } from '../../src/engine/context.js';
-import { confirmOnDisk, fileOnDisk } from '../../src/engine/restore.js';
+import { confirmOnDisk, fileOnDisk, refreshFileStatus } from '../../src/engine/restore.js';
 import { applyToDatabase } from '../../src/engine/retention.js';
+import * as locks from '../../src/engine/locks.js';
 import { setLogLevel } from '../../src/log.js';
 
 setLogLevel('error');
@@ -41,6 +42,7 @@ function fakeServers(answers, candidates = [sql1, sql2]) {
 }
 
 const unreachable = () => Object.assign(new Error('Failed to connect to sql1:1433'), { code: 'ESOCKET' });
+const notDeleted = () => Object.assign(new Error('SQL Server did not delete it'), { number: 50065 });
 const refused = () => Object.assign(new Error('Mostly-On refused the backup file path'), { number: 50060 });
 
 beforeEach(() => sqlShare._setForTests());
@@ -60,9 +62,9 @@ test('exists: the preferred server and the writer are asked first, and only the 
 
 test('exists: true, false, or unknown when no server could answer', async () => {
     //SETUP
-    const seenBySecond = { 1: [{ file_exists: false }], 2: [{ file_exists: true }] };
-    const seenByNone = { 1: [{ file_exists: false }], 2: [{ file_exists: false }] };
-    const firstDownSecondNo = { 1: unreachable(), 2: [{ file_exists: false }] };
+    const seenBySecond = { 1: [{ file_exists: false, folder_exists: true }], 2: [{ file_exists: true }] };
+    const seenByNone = { 1: [{ file_exists: false, folder_exists: true }], 2: [{ file_exists: false, folder_exists: true }] };
+    const firstDownSecondNo = { 1: unreachable(), 2: [{ file_exists: false, folder_exists: true }] };
     const allDown = { 1: unreachable(), 2: unreachable() };
 
     //SUT
@@ -82,6 +84,24 @@ test('exists: true, false, or unknown when no server could answer', async () => 
     assert.equal(oneAnswer, false, 'an answer from the second server counts');
     assert.equal(nobody, 'unknown');
     assert.equal(noCandidates, 'unknown');
+});
+
+test('exists: a server that does not see the folder either cannot tell (its share may not be mounted)', async () => {
+    //SETUP
+    const unmounted = [{ file_exists: false, folder_exists: false }];
+    const noFile = [{ file_exists: false, folder_exists: true }];
+
+    //SUT
+    fakeServers({ 1: unmounted }, [sql1]);
+    const alone = await sqlShare.exists(file);
+    fakeServers({ 1: unmounted, 2: noFile });
+    const otherSeesFolder = await sqlShare.exists(file);
+    fakeServers({ 1: unmounted, 2: [{ file_exists: true, folder_exists: true }] });
+    const otherSeesFile = await sqlShare.exists(file);
+
+    assert.equal(alone, 'unknown');
+    assert.equal(otherSeesFolder, false);
+    assert.equal(otherSeesFile, true);
 });
 
 test('a refused path is not retried on the other servers', async () => {
@@ -117,12 +137,67 @@ test('remove: deleted, missing, or postponed when no server could do it', async 
     assert.equal(noServer, 'postponed');
 });
 
-test('remove: a file SQL Server will not delete is an error, not postponed', async () => {
+test('remove: when one server may not delete the file, the next one is asked', async () => {
     //SETUP
-    fakeServers({ 1: Object.assign(new Error('SQL Server did not delete it'), { number: 50065 }), 2: [{ outcome: 'deleted' }] });
+    const calls = fakeServers({ 1: notDeleted(), 2: [{ outcome: 'deleted' }] });
 
     //SUT
-    await assert.rejects(() => sqlShare.remove(file), /did not delete/);
+    const outcome = await sqlShare.remove(file);
+
+    assert.equal(outcome, 'deleted');
+    assert.deepEqual(calls.filter((c) => c.serverId).map((c) => c.serverId), [1, 2]);
+});
+
+test('remove: a file no server will delete is an error, not postponed or missing', async () => {
+    //SETUP
+    const allRefuse = { 1: notDeleted(), 2: notDeleted() };
+    const otherDown = { 1: notDeleted(), 2: unreachable() };
+    const otherSaysMissing = { 1: notDeleted(), 2: [{ outcome: 'missing' }] };
+
+    //SUT
+    for (const answers of [allRefuse, otherDown, otherSaysMissing]) {
+        fakeServers(answers);
+        await assert.rejects(() => sqlShare.remove(file), /did not delete/);
+    }
+});
+
+test('remove: a wrong path is final, and is not sent to the other servers', async () => {
+    //SETUP
+    const calls = fakeServers({ 1: refused(), 2: [{ outcome: 'deleted' }] });
+
+    //SUT
+    await assert.rejects(() => sqlShare.remove(file), /refused/);
+
+    assert.equal(calls.filter((c) => c.serverId).length, 1);
+});
+
+test('remove: a server that does not see the folder cannot say the file is missing', async () => {
+    //SETUP
+    const noFolder = [{ outcome: 'no_folder' }];
+
+    //SUT
+    fakeServers({ 1: noFolder }, [sql1]);
+    const alone = await sqlShare.remove(file);
+    fakeServers({ 1: noFolder, 2: [{ outcome: 'deleted' }] });
+    const other = await sqlShare.remove(file);
+
+    assert.equal(alone, 'postponed');
+    assert.equal(other, 'deleted');
+});
+
+test('remove: a server that did not answer is not asked again in the same run; one that refused is', async () => {
+    //SETUP
+    const skip = new Set();
+    const timeout = Object.assign(new Error('Timeout: Request failed to complete in 30000ms'), { code: 'ETIMEOUT' });
+    const sql3 = { id: 3, name: 'sql3' };
+    const calls = fakeServers({ 1: timeout, 2: notDeleted(), 3: [{ outcome: 'deleted' }] }, [sql1, sql2, sql3]);
+
+    //SUT
+    await sqlShare.remove(file, { skip });
+    await sqlShare.remove(file, { skip });
+
+    assert.deepEqual([...skip], [1]);
+    assert.deepEqual(calls.filter((c) => c.serverId).map((c) => c.serverId), [1, 2, 3, 2, 3]);
 });
 
 test('list: file names only, from the first server that answers; null when none can', async () => {
@@ -162,7 +237,7 @@ test('visibleFrom: one result per server, null for one that could not be asked',
 
 test('ensureDir and isFree ask the server that is about to write', async () => {
     //SETUP
-    const calls = fakeServers({ 2: [{ file_exists: false }] });
+    const calls = fakeServers({ 2: [{ file_exists: false, folder_exists: true }] });
 
     //SUT
     await sqlShare.ensureDir(sql2, 'Sales/LOG');
@@ -224,7 +299,7 @@ test('restore: "unknown" never marks a file missing; a real "no" does', async ()
     const unknown = await confirmOnDisk(f, { attempts: 2, delayMs: 0 });
     const statusAfterUnknown = backups.get(f.id).file_status;
     const unknownAgain = await fileOnDisk(f);
-    fakeServers({ [s1.id]: [{ file_exists: false }] }, [{ id: s1.id, name: 'sql1' }]);
+    fakeServers({ [s1.id]: [{ file_exists: false, folder_exists: true }] }, [{ id: s1.id, name: 'sql1' }]);
     const missing = await confirmOnDisk(backups.get(f.id), { attempts: 2, delayMs: 0 });
     const statusAfterNo = backups.get(f.id).file_status;
     fakeServers({ [s1.id]: [{ file_exists: true }] }, [{ id: s1.id, name: 'sql1' }]);
@@ -237,6 +312,103 @@ test('restore: "unknown" never marks a file missing; a real "no" does', async ()
     assert.equal(statusAfterNo, 'missing');
     assert.equal(back, true);
     assert.equal(backups.get(f.id).file_status, 'present');
+});
+
+test('restore: a lone server that sees neither the file nor its folder never marks the file missing', async () => {
+    //SETUP
+    const { s1, db } = catalog();
+    const f = insertFile(db, s1, 'LOG', 100, 200, 0);
+    fakeServers({ [s1.id]: [{ file_exists: false, folder_exists: false }] }, [{ id: s1.id, name: 'sql1' }]);
+
+    //SUT
+    const confirmed = await confirmOnDisk(f, { attempts: 2, delayMs: 0 });
+    const checked = await fileOnDisk(f);
+
+    assert.equal(confirmed, 'unknown');
+    assert.equal(checked, 'unknown');
+    assert.equal(backups.get(f.id).file_status, 'present');
+});
+
+/** A server whose folders hold `names` (null: it does not see the folders); records the procedures called. */
+function fakeFolders(server, names) {
+    const calls = [];
+    sqlShare._setForTests({
+        candidates: () => [server],
+        run: async (serverId, c) => {
+            const proc = /mostly_on\.(\w+)/.exec(c.text)[1];
+            const rel = c.params.rel.value;
+            calls.push([proc, rel]);
+            if (proc === 'list_folder') {
+                if (!names) throw Object.assign(new Error('This SQL Server does not see the folder'), { number: 50066 });
+                return { recordset: names.map((name) => ({ name, is_directory: false })) };
+            }
+            return { recordset: [{ file_exists: !!names?.includes(rel.split('/').at(-1)), folder_exists: !!names }] };
+        },
+    });
+    return calls;
+}
+
+test('refreshFileStatus: one listing per folder, and only a file it does not show is checked on its own', async () => {
+    //SETUP
+    const { s1, db } = catalog();
+    const logs = [1, 2, 3, 4].map((n) => insertFile(db, s1, 'LOG', n * 100, n * 100 + 100, 0));
+    const name = (f) => f.rel_path.split('/').at(-1);
+    backups.markStatus(logs[1].id, 'missing');
+    backups.markStatus(logs[3].id, 'deleted');
+    const calls = fakeFolders({ id: s1.id, name: 'sql1' }, [name(logs[0]), name(logs[1])]);
+
+    //SUT
+    await refreshFileStatus(backups.all(db.id));
+
+    assert.deepEqual(calls, [
+        ['list_folder', 'Sales/LOG'],
+        ['file_info', logs[2].rel_path],
+    ]);
+    assert.deepEqual(
+        logs.map((f) => backups.get(f.id).file_status),
+        ['present', 'present', 'missing', 'deleted'],
+    );
+});
+
+test('refreshFileStatus: a folder no server sees changes nothing', async () => {
+    //SETUP
+    const { s1, db } = catalog();
+    const f = insertFile(db, s1, 'LOG', 100, 200, 0);
+    const calls = fakeFolders({ id: s1.id, name: 'sql1' }, null);
+
+    //SUT
+    await refreshFileStatus(backups.all(db.id));
+
+    assert.equal(backups.get(f.id).file_status, 'present');
+    assert.equal(calls.length, 1);
+});
+
+test('retention: stops between files while a failover waits for the database', async () => {
+    //SETUP
+    const { s1, db } = catalog();
+    const old = [90, 80, 70].map((days, i) => insertFile(db, s1, 'FULL', 100 + i * 10, 105 + i * 10, days));
+    insertFile(db, s1, 'FULL', 300, 310, 1);
+    let failover = null;
+    let deletes = 0;
+    sqlShare._setForTests({
+        candidates: () => [{ id: s1.id, name: 'sql1' }],
+        run: async () => {
+            deletes++;
+            failover ??= locks.acquire(db.id, 'exclusive', { timeoutMs: 5000 }); // asked for during the first delete
+            return { recordset: [{ outcome: 'deleted' }] };
+        },
+    });
+
+    //SUT
+    const result = await applyToDatabase(db);
+    const release = await failover;
+    release();
+
+    assert.equal(deletes, 1);
+    assert.equal(result.deleted.length, 1);
+    assert.equal(result.gaveWay.length, 2);
+    assert.deepEqual(result.postponed, []);
+    assert.equal(old.filter((f) => backups.get(f.id).file_status === 'present').length, 2, 'the rest waits for the next run');
 });
 
 test('retention: a file no server could delete stays present and is reported as postponed', async () => {

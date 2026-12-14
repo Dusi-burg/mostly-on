@@ -55,6 +55,13 @@ export async function exists(file) {
     return fs.existsSync(controllerPath(file.rel_path, serversRepo.get(file.server_id)));
 }
 
+/** exists() for many files: a Map of file id to true or false. */
+export async function existsAll(files) {
+    const found = new Map();
+    for (const f of files) found.set(f.id, await exists(f));
+    return found;
+}
+
 /**
  * Whether the controller sees a file just written: one result, for the
  * controller (serverId null). A wrong path mapping would silently break

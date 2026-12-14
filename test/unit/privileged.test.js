@@ -4,6 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as P from '../../src/sql/privileged.js';
 import { classifyHelperStatus } from '../../src/sql/inspect.js';
+import { setupScriptFor } from '../../src/sql/setup-script.js';
+import { setEngineConfig } from '../../src/engine/context.js';
 
 /** The text may only name the procedure and pass @parameters: no values, names or paths. */
 function assertOnlyPlaceholders(c, proc) {
@@ -74,16 +76,48 @@ test('readiness: ready, missing, out of date, unsigned, no permissions', () => {
     assert.match(classifyHelperStatus({ ...ready, read_msdb: 0 }).problems[0], /read permissions/);
 });
 
-test('readiness: the two shared-folder procedures need the mostly_on_files signature, and its login in sysadmin', () => {
+test('readiness: with SHARE_ACCESS=filesystem a server without the mostly_on_files certificate is ready; with sql it has to run the script again', () => {
+    //SETUP
+    const noCertificate = { ...ready, files_signed: 0, files_signer_sysadmin: 0 };
+
+    //SUT
+    const byDefault = classifyHelperStatus(noCertificate);
+    const filesystem = classifyHelperStatus(noCertificate, null, { shareAccess: 'filesystem' });
+    const sql = classifyHelperStatus(noCertificate, null, { shareAccess: 'sql' });
+
+    assert.equal(byDefault.ready, true);
+    assert.equal(filesystem.ready, true);
+    assert.equal(sql.ready, false);
+    assert.equal(sql.problems.length, 1);
+    assert.match(sql.problems[0], /without SHARE_ACCESS=sql.*Download the setup script again and run it/);
+});
+
+test('the setup script of a server says how Mostly-On reaches the share', () => {
+    //SETUP
+    const server = { name: 'sql1', host: 'sql1', port: 1433, username: 'mostly_on', sql_backup_root: '/backup' };
+
+    //SUT
+    setEngineConfig({});
+    const filesystem = setupScriptFor(server);
+    setEngineConfig({ shareAccess: 'sql' });
+    const sql = setupScriptFor(server);
+    setEngineConfig({});
+
+    assert.match(filesystem, /IF \(N'filesystem'=N'sql'\) BEGIN;/);
+    assert.match(sql, /IF \(N'sql'=N'sql'\) BEGIN;/);
+    assert.doesNotMatch(filesystem + sql, /\$\(\w+\)/, 'every variable is filled in');
+});
+
+test('readiness: with SHARE_ACCESS=sql the two shared-folder procedures need the mostly_on_files signature, and its login in sysadmin', () => {
     //SETUP
     const resigned = { ...ready, files_signed: 1 };
     const notSysadmin = { ...ready, files_signer_sysadmin: 0 };
     const noLogin = { ...ready, files_signer_sysadmin: null };
 
     //SUT
-    const unsigned = classifyHelperStatus(resigned);
-    const demoted = classifyHelperStatus(notSysadmin);
-    const missing = classifyHelperStatus(noLogin);
+    const unsigned = classifyHelperStatus(resigned, null, { shareAccess: 'sql' });
+    const demoted = classifyHelperStatus(notSysadmin, null, { shareAccess: 'sql' });
+    const missing = classifyHelperStatus(noLogin, null, { shareAccess: 'sql' });
 
     assert.equal(unsigned.ready, false);
     assert.match(unsigned.problems[0], /not signed with the mostly_on_files certificate/);
@@ -169,6 +203,11 @@ test('the setup script: a second certificate in sysadmin signs only the two shar
     assert.deepEqual(signatures.sort(), ['create_folder', 'delete_backup_file']);
     assert.match(sql, /AND p\.name NOT IN \(N'create_folder', N'delete_backup_file'\);/, 'mostly_on_signing signs the others');
     assert.match(sql, /ALTER SERVER ROLE sysadmin ADD MEMBER mostly_on_files;/);
+    const conditional = /\nIF \(N'\$\(ShareAccess\)'=N'sql'\) BEGIN;\r?\n([\s\S]*?)\nEND;/.exec(sql)?.[1] ?? '';
+    for (const what of [/CREATE CERTIFICATE mostly_on_files/, /CREATE LOGIN mostly_on_files/, /sysadmin ADD MEMBER mostly_on_files/]) {
+        assert.match(conditional, what, 'only with SHARE_ACCESS=sql');
+        assert.equal(sql.match(new RegExp(what, 'g')).length, 1);
+    }
     assert.match(sql, /ALTER CERTIFICATE mostly_on_files REMOVE PRIVATE KEY;/);
     assert.match(sql, /IF \(CERT_ID\(N'mostly_on_files'\) IS NOT NULL\) DROP CERTIFICATE mostly_on_files;/, 'a new run starts clean');
     assert.doesNotMatch(sql, /xp_fileexist|xp_dirtree/, 'they answer falsely without sysadmin: never used');

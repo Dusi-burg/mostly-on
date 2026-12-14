@@ -38,7 +38,7 @@ import { BusyError } from '../locks.js';
 import { nudgeDatabase } from '../restore-loop.js';
 import { startBackup, ensureDir, uniqueRelPath } from '../backup.js';
 import { restorableRange, pointInTimePlan, stopReached, stopAtLocal, lineageProblem } from '../chain.js';
-import { confirmOnDisk, fileOnDisk, assertSameBackup } from '../restore.js';
+import { confirmOnDisk, refreshFileStatus, assertSameBackup } from '../restore.js';
 import { copyMoves, inPlaceMoves } from '../restore-plan.js';
 import { translatePath, backupRelDir, dbFolder } from '../../paths.js';
 import { isBackupOnly, dbLabel } from '../backup-rules.js';
@@ -133,7 +133,7 @@ export function planFiles(ctx) {
 
 /** Works out the plan and checks every file is on the share; saves it in the operation. */
 async function makePlan(ctx, db, at) {
-    for (const f of familyFiles(db)) if (f.file_status !== 'deleted') await fileOnDisk(f);
+    await refreshFileStatus(familyFiles(db));
     const plan = pointInTimePlan({ files: familyFiles(db), lineage: forks.lineage(db.id), at });
     if (plan.problem) throw new Error(plan.problem);
     for (const f of [plan.full, plan.diff, ...plan.logs].filter(Boolean)) {

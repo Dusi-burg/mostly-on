@@ -129,11 +129,11 @@ function relParam(rel) {
 
 /** Creates <folder>/<type> (and its parent); result row { path }. */
 export const createFolder = ({ rel }) => call('create_folder', { rel: relParam(rel) });
-/** Deletes one .bak/.trn backup file; result row { outcome: 'deleted'|'missing' }. */
+/** Deletes one .bak/.trn backup file; result row { outcome: 'deleted'|'missing'|'no_folder' } (no_folder: its folder is not there either). */
 export const deleteBackupFile = ({ rel }) => call('delete_backup_file', { rel: relParam(rel) });
-/** Result row { file_exists, size_bytes }. */
+/** Result row { file_exists, folder_exists } (folder_exists: whether the file's folder is there). */
 export const fileInfo = ({ rel }) => call('file_info', { rel: relParam(rel) });
-/** Result rows { name, is_directory, size_bytes } of <folder>/<type>; none if it does not exist. */
+/** Result rows { name, is_directory, size_bytes } of <folder>/<type>; error 50066 if it is not there. */
 export const listFolder = ({ rel }) => call('list_folder', { rel: relParam(rel) });
 /** Result row { backup_root, reachable }. */
 export const shareCheck = () => call('share_check', {});
