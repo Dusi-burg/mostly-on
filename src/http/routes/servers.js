@@ -49,14 +49,52 @@ export function removeBlocker(id) {
     return null;
 }
 
-function withHealth(s) {
+/**
+ * Point-in-time copies being restored onto a server right now. They are not
+ * among its databases on the Overview until they are online (discovery lists
+ * only ONLINE ones), so it shows these instead: the copy's name, the database
+ * it is a copy of, the point in time, and the step it is at.
+ */
+export function copiesBeingRestored(serverId, unfinished = ops.unfinished()) {
+    return unfinished
+        .filter((op) => op.type === 'pitr_copy' && op.params?.targetServerId === serverId)
+        .map((op) => {
+            const i = op.steps.findIndex((st) => st.name === op.current_step);
+            const step = op.steps[i];
+            return {
+                name: op.params.newName,
+                operation_id: op.id,
+                source_id: op.database_id,
+                source_name: databases.get(op.database_id)?.name ?? null,
+                at: op.params.at,
+                started_at: op.created_at,
+                created_by: op.created_by,
+                step: step ? { number: i + 1, count: op.steps.length, label: step.label, detail: step.detail ?? null } : null,
+            };
+        });
+}
+
+/** A server as the API returns it: its row, its last health check, and the backup share's free space. Exported for tests. */
+export function withHealth(s) {
     const h = health.getHealth(s.id);
     return {
         ...s,
         remove_blocker: s.removed_at ? null : removeBlocker(s.id),
         work: slotStatus(s.id), // backups and restores: the limit, running now, waiting
+        restoring_copies: copiesBeingRestored(s.id),
         health: h
-            ? { ok: h.ok, checkedAt: h.checkedAt, error: h.error, warnings: h.warnings, info: h.info, databases: h.databases, setup: h.setup, volumes: h.volumes ?? null }
+            ? {
+                  ok: h.ok,
+                  checkedAt: h.checkedAt,
+                  error: h.error,
+                  warnings: h.warnings,
+                  info: h.info,
+                  databases: h.databases,
+                  setup: h.setup,
+                  volumes: h.volumes ?? null,
+                  // SHARE_ACCESS=sql: whether this server reaches the shared folder.
+                  share: h.share ?? null,
+              }
             : null,
         // Free space on the backup share, where this server's backups go (null before the first check).
         share: diskSpace.shareOf(s),

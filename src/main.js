@@ -42,6 +42,7 @@ import * as P from './sql/privileged.js';
 import * as notifier from './notify/notifier.js';
 import { createPushover } from './notify/pushover.js';
 import * as alerts from './notify/alerts.js';
+import * as stallWatch from './stall-watch.js';
 
 let cfg;
 try {
@@ -75,6 +76,7 @@ events.add('info', 'controller', `Controller ${version} starting`, { data: { ver
 if (firstUser === 'created') events.add('info', 'user', `Created the first user, ${cfg.adminUser}, from ADMIN_USER and ADMIN_PASSWORD_HASH`);
 else if (cfg.adminPasswordHash) log.info('ADMIN_USER and ADMIN_PASSWORD_HASH are not used: users exist and are managed on the Users page.');
 
+stallWatch.start();
 await health.checkAll();
 await reconcileOnStartup();
 health.start();
@@ -115,6 +117,7 @@ async function shutdown(signal) {
     if (stopping) return;
     stopping = true;
     log.info('Shutting down', { signal });
+    stallWatch.stop();
     alerts.stop();
     scheduler.stop();
     jobs.stop();

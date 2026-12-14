@@ -16,6 +16,7 @@ for host in ${SETUP_SERVERS:-sql1 sql2}; do
         IF (SUSER_ID(N'mostly_on') IS NULL) CREATE LOGIN mostly_on WITH PASSWORD=N'\$(LoginPassword)', CHECK_POLICY=OFF;
         ELSE ALTER LOGIN mostly_on WITH PASSWORD=N'\$(LoginPassword)';"
     "${SQLCMD}" -C -S "${host}" -U sa -P "${MSSQL_SA_PASSWORD}" -b -i /setup/mostly-on-helpers.sql \
-        -v ServiceLogin="mostly_on" BackupRoot="/var/opt/mssql/backup" StandbyRoot="default" FallbackOwner="sa"
+        -v ServiceLogin="mostly_on" BackupRoot="/var/opt/mssql/backup" StandbyRoot="default" FallbackOwner="sa" \
+           ShareAccess="${SHARE_ACCESS:-filesystem}"
 done
 echo "Mostly-On setup finished on: ${SETUP_SERVERS:-sql1 sql2}"
