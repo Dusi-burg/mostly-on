@@ -4,6 +4,7 @@
 // only need their single quotes doubled.
 import fs from 'node:fs';
 import path from 'node:path';
+import { shareAccess } from '../engine/context.js';
 
 const TEMPLATE = path.join(import.meta.dirname, '..', '..', 'sql', 'mostly-on-helpers.sql');
 
@@ -13,6 +14,7 @@ export function setupScriptFor(server, { now = new Date() } = {}) {
         BackupRoot: server.sql_backup_root,
         StandbyRoot: server.standby_root || 'default',
         FallbackOwner: 'sa',
+        ShareAccess: shareAccess(), // 'sql' adds the mostly_on_files certificate, whose login is in sysadmin
     };
     const text = fs.readFileSync(TEMPLATE, 'utf8').replace(/\$\((\w+)\)/g, (m, name) => (name in values ? String(values[name]).replace(/'/g, "''") : m));
     const header =

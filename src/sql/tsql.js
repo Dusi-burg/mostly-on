@@ -258,7 +258,9 @@ OUTER APPLY (
 WHERE d.name=@db;`;
 
 // Is the server ready for Mostly-On? Helper procedure version (NULL if they
-// are missing), whether they are all still signed, and the permissions the
+// are missing), whether they are all still signed (create_folder and
+// delete_backup_file are counted apart, in files_signed: they have their own
+// certificate, and only with SHARE_ACCESS=sql), and the permissions the
 // login needs, and the folders the setup script was last run with. Runs as the
 // login Mostly-On uses.
 export const HELPER_STATUS = `
@@ -271,11 +273,30 @@ IF (OBJECT_ID(N'master.mostly_on.setup_values', N'FN') IS NOT NULL)
 SELECT @version AS helper_version,
        JSON_VALUE(@setup, N'$.backup_root') AS setup_backup_root,
        JSON_VALUE(@setup, N'$.standby_root') AS setup_standby_root,
-       (SELECT COUNT(*) FROM master.sys.procedures AS p WHERE p.schema_id=SCHEMA_ID(N'mostly_on')) AS procedures,
+       (SELECT COUNT(*)
+        FROM master.sys.procedures AS p
+        WHERE p.schema_id=SCHEMA_ID(N'mostly_on')
+          AND p.name NOT IN (N'create_folder', N'delete_backup_file')) AS procedures,
        (SELECT COUNT(*)
         FROM master.sys.procedures AS p
         INNER JOIN master.sys.crypt_properties AS cp ON cp.major_id=p.object_id
-        WHERE p.schema_id=SCHEMA_ID(N'mostly_on')) AS signed_procedures,
+        WHERE p.schema_id=SCHEMA_ID(N'mostly_on')
+          AND p.name NOT IN (N'create_folder', N'delete_backup_file')) AS signed_procedures,
+       (SELECT COUNT(*)
+        FROM master.sys.procedures AS p
+        INNER JOIN master.sys.crypt_properties AS cp ON cp.major_id=p.object_id
+        INNER JOIN master.sys.certificates AS c ON c.thumbprint=cp.thumbprint
+        WHERE p.schema_id=SCHEMA_ID(N'mostly_on')
+          AND p.name IN (N'create_folder', N'delete_backup_file')
+          AND c.name=N'mostly_on_files') AS files_signed,
+       -- Not IS_SRVROLEMEMBER(N'sysadmin', N'mostly_on_files'): for a caller outside sysadmin it
+       -- returns NULL. The catalog views show the membership with VIEW ANY DEFINITION.
+       CASE WHEN EXISTS (SELECT NULL
+                         FROM master.sys.server_role_members AS rm
+                         INNER JOIN master.sys.server_principals AS r ON r.principal_id=rm.role_principal_id
+                         INNER JOIN master.sys.server_principals AS m ON m.principal_id=rm.member_principal_id
+                         WHERE r.name=N'sysadmin'
+                           AND m.name=N'mostly_on_files') THEN 1 ELSE 0 END AS files_signer_sysadmin,
        HAS_PERMS_BY_NAME(N'master.mostly_on.take_backup', N'OBJECT', N'EXECUTE') AS can_execute,
        HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER STATE') AS view_server_state,
        HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW ANY DEFINITION') AS view_any_definition,

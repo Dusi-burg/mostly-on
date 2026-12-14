@@ -33,6 +33,7 @@ SQL Server Express Edition has no SQL Server Agent, and for anything less than E
 - [Quick start demo](#quick-start-trying-it-out-in-a-sandbox)
 - [Deploying](#deploying)
 - [The shared backup folder](#the-shared-backup-folder)
+- [Reaching the share through SQL Server](#reaching-the-share-through-sql-server)
 - [Configuration](#configuration)
 - [SQL Server requirements](#sql-server-requirements)
 - [How it works](#how-it-works)
@@ -151,6 +152,40 @@ To set it up, NFS or SMB, follow the [setup guides](#deploying).
 
 ---
 
+## Reaching the share through SQL Server
+
+Optionally, the Mostly-On container does not need the shared backup folder mounted at all. With `SHARE_ACCESS=sql`, every operation on the folder goes through the SQL Servers' helper procedures (setup script version 10 or later). The default, `SHARE_ACCESS=filesystem`, keeps the folder mounted in the controller at `BACKUP_ROOT`, as described above.
+
+| What | Procedure | How |
+|---|---|---|
+| Create a backup folder | `mostly_on.create_folder` | `xp_create_subdir` |
+| Is a file there, and is its folder | `mostly_on.file_info` | `sys.dm_os_file_exists` |
+| Delete an expired `.bak` / `.trn` | `mostly_on.delete_backup_file` | `xp_delete_file` (SQL Server backups only) |
+| List a backup folder (orphan files) | `mostly_on.list_folder` | `sys.dm_os_enumerate_filesystem` |
+| Does this server reach the folder | `mostly_on.share_check` | `sys.dm_os_file_exists` |
+
+Mostly-On sends only the path **relative** to the shared folder (`Sales/LOG/Sales_LOG_20261201_101500_sql1.trn`); each SQL Server builds the full path from its own setup, and refuses any other form.
+
+**Which server does the work.** The server about to write or restore a file when there is one, then the server that wrote the file, then the database's other servers, then any other server. Only servers that are enabled, reachable, set up, and that reach the folder at their last health check are asked. So after a failover, or with a server switched off, another one does the work. When no server can, nothing is decided on a guess: retention keeps the file for its next run, and shipping tries again later; a file is never marked *missing* because nobody could look. A server that doesn't see the file's folder either doesn't count as an answer, because its share may not be mounted. If a server may not delete a file, the next one is asked.
+
+**Why a second certificate.** `xp_create_subdir` and `xp_delete_file` only run for members of `sysadmin`, even inside a procedure signed with `CONTROL SERVER`. With `SHARE_ACCESS=sql`, and only then, the setup script therefore signs `create_folder` and `delete_backup_file`, and only those two, with a second certificate, `mostly_on_files`, whose login is in `sysadmin`. Its private key is removed right after signing, both procedures call no other module and no dynamic SQL, they accept only the relative path in Mostly-On's own form, and `xp_delete_file` also refuses any file that is not a SQL Server backup. Mostly-On's own login still has no server role.
+
+**Free space of the share.** With `SHARE_ACCESS=sql` it is not read: the controller has no mount, and the SQL Servers have no supported way to read the free space of a share.
+
+**Full share, on any server.** When a backup fails because its destination is full (error 3202 with *There is not enough space on the disk* or *No space left on device*), Mostly-On raises a *Backup share full* alert for that server, next to the backup's own failure. With `SHARE_ACCESS=sql` it is the only warning about a full share, and it clears once those backups succeed again.
+
+**To switch to it:**
+
+- Set `SHARE_ACCESS=sql` (in `.env`) and restart Mostly-On. Then download the setup script again for every server and run it: the new one adds the second certificate. Until then, the server's page and an alert say that the setup script has to run again, and backups and failovers on that server wait.
+- To switch back, set `SHARE_ACCESS=filesystem`, restart, and run the newly downloaded script again: it removes the second certificate and its login.
+- Every SQL Server's service account must be able to read, write and delete what the others wrote in the folder. With different accounts or user IDs, give the folder default ACLs (`setfacl -d`) or use NFS `all_squash`: folders that SQL Server creates do not get group write.
+- Only the SQL Servers need the share. Give write access to their service accounts only: SQL Server follows links inside the folder, so anyone who can write there can point a folder somewhere else.
+- The controller no longer needs the share mounted. The "Shared backup folder, as Mostly-On sees it" setting of a server is ignored.
+- A server that does not reach the folder shows on its page and raises a *Shared backup folder* alert.
+- An empty folder in place of the share doesn't count. If the share isn't mounted on a Linux server, its mount point is still there, so a server must also see the backup folders Mostly-On wrote to most recently. Until it does, it doesn't create folders or take backups, so they can't land on its own disk unnoticed. (With no backups in the catalog yet, there's nothing to look for. So check the share before the first backups.)
+
+---
+
 ## Configuration
 
 Everything is set through environment variables (see `.env.example`). Everything else is set in the dashboard under **Settings**.
@@ -167,7 +202,8 @@ Everything is set through environment variables (see `.env.example`). Everything
 | `LOG_LEVEL` | | `info` | `debug`, `info`, `warn` or `error`. Logs are JSON lines on stdout. |
 | `PUSHOVER_APP_TOKEN`, `PUSHOVER_USER_KEY` | | | Turn on Pushover notifications. Without them, alerts only show in the dashboard. |
 | `PUSHOVER_API_URL` | | Pushover's API | Only for testing against a mock. |
-| `PORT`, `DATA_DIR`, `BACKUP_ROOT` | | `8080`, `/data`, `/backup` | Container paths and port; rarely changed. |
+| `SHARE_ACCESS` | | `filesystem` | `filesystem` reaches the shared backup folder through the mount at `BACKUP_ROOT`, `sql` through the SQL Servers. See [Reaching the share through SQL Server](#reaching-the-share-through-sql-server). |
+| `PORT`, `DATA_DIR`, `BACKUP_ROOT` | | `8080`, `/data`, `/backup` | Container paths and port; rarely changed. `BACKUP_ROOT` is only used with `SHARE_ACCESS=filesystem`. |
 | `MSSQL_SA_PASSWORD` | demo only | | `sa` password for the demo SQL Server containers. |
 | `MOSTLY_ON_SQL_PASSWORD` | demo only | | Password of the restricted `mostly_on` login the demo creates on its SQL Servers. |
 
@@ -201,12 +237,13 @@ What that means in practice:
 - **Mostly-On's login on its own can do almost nothing.** It cannot read your data, create logins, change server settings, or back up and restore anything directly. (The backup files hold all your data, so protect the shared backup folder too! Backups of `master` and `msdb` also hold the server's logins with their password hashes, its credentials and its jobs.)
 - **The procedures have guard rails.** They back up the system databases master, model and msdb, but never restore or change them, and never touch tempdb. They only read or write backup files inside the shared backup folder. They drop a database only when nobody can write to it (`RESTORING`, or a read-only `STANDBY` copy): a secondary you remove, or the copy of a database that was dropped on its primary. The one exception is a [test restore](#test-restores)'s temporary copy, which they restored themselves and recorded (by name, database ID and creation time). Restored database files only go to the server's default data and log folders. They never make Mostly-On's login the owner of a database, so they can't be used to read your data either.
 - **One extra login, `mostly_on_test_owner`.** `DBCC CHECKDB` needs `db_owner` of the database it checks, which a signed procedure can't get. So the setup script creates this login: disabled, with no server roles and a random password nobody knows. Test copies are owned by it, and the procedure that runs CHECKDB acts as it, only on a test copy.
+- **No login in `sysadmin`, with one opt-in exception.** Only with [`SHARE_ACCESS=sql`](#reaching-the-share-through-sql-server), the script also creates `mostly_on_files`, a login in `sysadmin` made from a second certificate. Nobody can log in with it; it only lends its rights to the two procedures that create folders and delete backup files on the share. With the default, `SHARE_ACCESS=filesystem`, it doesn't exist.
 - **They can still do what failover needs.** That includes overwriting a database and taking one offline, which is the job itself. The procedures accept **every user database on the server**, not only the ones Mostly-On manages. Whoever controls Mostly-On (its dashboard, or its SQL login) can therefore disrupt any user database on the server; protect both accordingly.
 - **Database owners are kept.** A restored database would otherwise belong to Mostly-On's login. When a copy is brought online at failover, it gets its original owner back if that login exists on the server: matched by SID first, then by name. If neither exists, it gets `sa`, and an event tells you how to fix it; a later failover to that server gives it back to its owner once the login exists. Any other database (one that Mostly-On didn't restore or hand to `sa` itself) always keeps its owner.
 
 Each [setup guide](#deploying) ends with the same steps: create a login for Mostly-On, register the server, then download its setup script on the server's page (under **Setup**) and run it as a sysadmin. Running the setup again is always safe.
 
-The **Servers** page shows whether each server is ready. A new version of Mostly-On may need a newer script, and so does changing a server's backup folder or undo-file folder in Mostly-On (the helper procedures only use the folders the script was run with). The page (and an alert) will tell you, and backups and failovers on that server will wait until you have run it again. The template is [`sql/mostly-on-helpers.sql`](sql/mostly-on-helpers.sql); review it before you run it.
+The **Servers** page shows whether each server is ready. A new version of Mostly-On may need a newer script, and so does changing a server's backup folder or undo-file folder in Mostly-On (the helper procedures only use the folders the script was run with), or switching to `SHARE_ACCESS=sql`. The page (and an alert) will tell you, and backups and failovers on that server will wait until you have run it again. The template is [`sql/mostly-on-helpers.sql`](sql/mostly-on-helpers.sql); review it before you run it.
 
 ---
 
@@ -255,7 +292,7 @@ The **Servers** page shows whether each server is ready. A new version of Mostly
   - Some databases need no backups: a test, scratch or staging copy you can recreate, or a read-only archive backed up years ago, before it was made read-only, whose backup history has since been cleaned up. Choose **Does not need backup** in the database's **⋯** menu. This will remove the red warning chip next to the database name.
   - The **no log backups** warning stays: switch such a database to SIMPLE recovery instead.
   - A read-only database marked this way is warned about again if it becomes writable, and managing a database removes its mark.
-- **Disk space.** Mostly-On watches the free space on the backup share (as the controller sees it) and on each server's data and log volumes (`sys.dm_os_volume_stats`). It turns amber below 10 GB or 10% free, whichever is larger, and red below 2 GB or 5%; on a small volume, at half and a quarter at most. Both raise an alert. On the Overview, a database with files on a low volume shows a **disk space** chip, and so does its server; the server's page lists every volume.
+- **Disk space.** Mostly-On watches the free space on the backup share (as the controller sees it; not with `SHARE_ACCESS=sql`, see [Reaching the share through SQL Server](#reaching-the-share-through-sql-server)) and on each server's data and log volumes (`sys.dm_os_volume_stats`). It turns amber below 10 GB or 10% free, whichever is larger, and red below 2 GB or 5%; on a small volume, at half and a quarter at most. Both raise an alert. On the Overview, a database with files on a low volume shows a **disk space** chip, and so does its server; the server's page lists every volume.
 - **Crash safety.** Every multi-step job (failovers, adding or reinitializing a secondary) is recorded step by step. After a restart, an interrupted job is never continued on its own: **Problems now** on the Activity page shows exactly where it stopped, what to check, and offers **Resume** or **Mark resolved**.
 
   ![Problems now on the Activity page with an interrupted "Add secondary" of ActivityDemo: the FULL backup and the preparation of sql2 done, the restore of the FULL on sql2 interrupted at 10 percent, two steps pending, and the buttons Resume and Mark resolved](docs/images/activity-interrupted.png)
