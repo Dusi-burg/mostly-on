@@ -59,7 +59,10 @@ function shareAccessBadge(hh) {
     if (!hh?.ok) return badge('unknown while the server is unreachable');
     if (!hh.share) return badge(hh.setup?.ready ? 'not checked yet' : 'unknown until the setup script is run');
     if (hh.share.reachable === null) return badge(`not checked: ${hh.share.error}`, 'warn');
-    return hh.share.reachable ? badge(`reachable (${hh.share.root})`, 'ok') : badge(`not reachable (${hh.share.root})`, 'err');
+    if (hh.share.reachable) return badge(`reachable (${hh.share.root})`, 'ok');
+    // An empty folder where the share should be: an unmounted share, most likely.
+    if (hh.share.missing) return badge(`not mounted? ${hh.share.missing} not found in ${hh.share.root}`, 'err');
+    return badge(`not reachable (${hh.share.root})`, 'err');
 }
 
 export function healthBadge(s) {

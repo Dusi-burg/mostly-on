@@ -23,10 +23,14 @@ const sql1 = { id: 1, name: 'sql1' };
 const sql2 = { id: 2, name: 'sql2' };
 const file = { id: 0, database_id: 7, server_id: 1, rel_path: 'Sales/LOG/Sales_LOG_20261201_101500_sql1.trn', file_status: 'present' };
 
-/** A fake SQL Server: answers[serverId] is a recordset, or an Error to throw. Records every call. */
-function fakeServers(answers, candidates = [sql1, sql2]) {
+/**
+ * A fake SQL Server: answers[serverId] is a recordset, or an Error to throw. Records every call.
+ * probes: the files whose folders seesShare() looks for (none: an empty catalog).
+ */
+function fakeServers(answers, candidates = [sql1, sql2], probes = []) {
     const calls = [];
     sqlShare._setForTests({
+        probes: () => probes,
         candidates: (q) => {
             calls.push({ candidates: q });
             return candidates;
@@ -253,6 +257,78 @@ test('ensureDir and isFree ask the server that is about to write', async () => {
     assert.equal(free, true);
 });
 
+const probeA = 'Sales/LOG/Sales_LOG_20261201_101500_sql1.trn';
+const probeB = 'HR/FULL/HR_FULL_20261130_220000_sql1.bak';
+
+/** A fake SQL Server whose file_info answers per relative path: answers[rel] is a row. */
+function fakeShare(answers, probes) {
+    const calls = [];
+    sqlShare._setForTests({
+        probes: () => probes,
+        candidates: () => [sql1, sql2],
+        run: async (serverId, c) => {
+            calls.push({ serverId, text: c.text, rel: c.params.rel?.value });
+            return { recordset: [answers[c.params.rel?.value] ?? { file_exists: false, folder_exists: false }] };
+        },
+    });
+    return calls;
+}
+
+test('seesShare: one backup folder Mostly-On wrote to is enough; seeing none means the share is not there', async () => {
+    //SETUP
+    fakeShare({ [probeB]: { file_exists: false, folder_exists: true } }, [probeA, probeB]);
+
+    //SUT
+    const secondFolder = await sqlShare.seesShare(sql1);
+
+    fakeShare({}, [probeA, probeB]);
+    const none = await sqlShare.seesShare(sql1);
+
+    fakeShare({}, []);
+    const emptyCatalog = await sqlShare.seesShare(sql1);
+
+    assert.deepEqual(secondFolder, { sees: true, missing: null });
+    assert.deepEqual(none, { sees: false, missing: 'Sales/LOG' });
+    assert.deepEqual(emptyCatalog, { sees: true, missing: null }); // nothing written yet: nothing to look for
+});
+
+test('ensureDir: a server that does not see where Mostly-On wrote backups creates no folder (an unmounted share)', async () => {
+    //SETUP
+    const calls = fakeShare({}, [probeA]);
+
+    //SUT
+    await assert.rejects(sqlShare.ensureDir(sql2, 'HR/DIFF'), /sql2 does not see Sales\/LOG .* probably not mounted/);
+
+    assert.deepEqual(
+        calls.map((c) => [c.serverId, c.text, c.rel]),
+        [[2, 'EXEC master.mostly_on.file_info @rel=@rel;', probeA]],
+    );
+});
+
+test('ensureDir: a server that sees the share creates the folder after one look', async () => {
+    //SETUP
+    const calls = fakeShare({ [probeA]: { file_exists: true, folder_exists: true } }, [probeA, probeB]);
+
+    //SUT
+    await sqlShare.ensureDir(sql2, 'HR/DIFF');
+
+    assert.deepEqual(
+        calls.map((c) => [c.serverId, c.text, c.rel]),
+        [
+            [2, 'EXEC master.mostly_on.file_info @rel=@rel;', probeA],
+            [2, 'EXEC master.mostly_on.create_folder @rel=@rel;', 'HR/DIFF'],
+        ],
+    );
+});
+
+test('ensureDir: a server that cannot be asked creates no folder', async () => {
+    //SETUP
+    fakeServers({ 2: unreachable() }, [sql1, sql2], [probeA]);
+
+    //SUT
+    await assert.rejects(sqlShare.ensureDir(sql2, 'HR/DIFF'), /Failed to connect/);
+});
+
 // --- the engine with a catalog ------------------------------------------------
 
 const KEY = crypto.randomBytes(32);
@@ -288,6 +364,23 @@ function insertFile(db, s1, type, first, last, daysAgo) {
         is_copy_only: 0,
     });
 }
+
+test('the folders seesShare looks for: the newest file still on disk of each database, newest first', () => {
+    //SETUP
+    const { s1, db } = catalog();
+    const hr = databases.manage({ name: 'HR', familyGuid: 'fam-hr', primaryServerId: s1.id });
+    insertFile(db, s1, 'FULL', 100, 200, 2);
+    const salesNewest = insertFile(db, s1, 'LOG', 200, 300, 1);
+    const salesGone = insertFile(db, s1, 'LOG', 300, 400, 0);
+    backups.markStatus(salesGone.id, 'missing');
+    const hrNewest = insertFile(hr, s1, 'DIFF', 100, 150, 0.5);
+
+    //SUT
+    const probes = backups.newestPresent(3);
+
+    assert.deepEqual(probes, [hrNewest.rel_path, salesNewest.rel_path]);
+    assert.deepEqual(backups.newestPresent(1), [hrNewest.rel_path]);
+});
 
 test('restore: "unknown" never marks a file missing; a real "no" does', async () => {
     //SETUP

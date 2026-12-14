@@ -182,6 +182,7 @@ Mostly-On sends only the path **relative** to the shared folder (`Sales/LOG/Sale
 - Only the SQL Servers need the share. Give write access to their service accounts only: SQL Server follows links inside the folder, so anyone who can write there can point a folder somewhere else.
 - The controller no longer needs the share mounted. The "Shared backup folder, as Mostly-On sees it" setting of a server is ignored.
 - A server that does not reach the folder shows on its page and raises a *Shared backup folder* alert.
+- An empty folder in place of the share doesn't count. If the share isn't mounted on a Linux server, its mount point is still there, so a server must also see the backup folders Mostly-On wrote to most recently. Until it does, it doesn't create folders or take backups, so they can't land on its own disk unnoticed. (With no backups in the catalog yet, there's nothing to look for. So check the share before the first backups.)
 
 ---
 

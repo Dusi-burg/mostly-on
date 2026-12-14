@@ -135,7 +135,9 @@ export function collectConditions() {
                 key: `shareaccess:${s.id}`,
                 kind: 'share_access',
                 severity: 'error',
-                message: `${s.name} does not reach the shared backup folder ${h.share.root}: backups and restores there fail, and Mostly-On asks the other servers for its files. Check that the folder is mounted (or the share is reachable) for SQL Server on ${s.name}.`,
+                message: h.share.missing
+                    ? `${s.name} sees ${h.share.root}, but not ${h.share.missing} in it, where Mostly-On has written backups: its share is probably not mounted. Backups on ${s.name} wait, so they don't land on its own disk, and Mostly-On asks the other servers for its files. Check that the share is mounted for SQL Server on ${s.name}.`
+                    : `${s.name} does not reach the shared backup folder ${h.share.root}: backups and restores there fail, and Mostly-On asks the other servers for its files. Check that the folder is mounted (or the share is reachable) for SQL Server on ${s.name}.`,
                 serverId: s.id,
                 link: link.server(s.id),
             });

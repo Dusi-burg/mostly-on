@@ -60,6 +60,22 @@ export function present(databaseId) {
     return getDb().prepare(`SELECT ${COLS} FROM backup_files WHERE database_id=? AND file_status='present' ORDER BY backup_finish, id`).all(databaseId);
 }
 
+/**
+ * Relative paths of the newest file still on disk of up to `limit` databases,
+ * newest first: the backup folders Mostly-On wrote to most recently
+ * (SHARE_ACCESS=sql checks that a server sees the share by looking for them).
+ */
+export function newestPresent(limit) {
+    return getDb()
+        .prepare(
+            `SELECT b.rel_path FROM backup_files AS b
+             WHERE b.id IN (SELECT MAX(x.id) FROM backup_files AS x WHERE x.file_status='present' GROUP BY x.database_id)
+             ORDER BY b.id DESC LIMIT ?`,
+        )
+        .all(limit)
+        .map((r) => r.rel_path);
+}
+
 /** Every catalog row of a database, including missing and deleted files (for chain decisions). */
 export function all(databaseId) {
     return getDb().prepare(`SELECT ${COLS} FROM backup_files WHERE database_id=? ORDER BY backup_finish, id`).all(databaseId);
