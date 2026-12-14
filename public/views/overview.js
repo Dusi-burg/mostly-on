@@ -43,9 +43,21 @@ function stateExpected(live, role) {
     return role === 'primary' ? live.state === 'ONLINE' && !live.isInStandby : live.state === 'RESTORING' || live.isInStandby;
 }
 
+/**
+ * A primary that is starting up (RECOVERING) is usually back online a moment
+ * later: SQL Server reopens a database with AUTO_CLOSE (the default on Express)
+ * each time it is used after a quiet spell. No colour: the db_state alert says
+ * when it lasts.
+ */
+const startingUp = (live, role) => role === 'primary' && live?.state === 'RECOVERING';
+
+function stateKind(live, role) {
+    return stateExpected(live, role) ? 'ok' : startingUp(live, role) ? '' : 'err';
+}
+
 export function stateBadge(live, role) {
     if (!live) return badge('unknown');
-    return badge(stateText(live, role), stateExpected(live, role) ? 'ok' : 'err');
+    return badge(stateText(live, role), stateKind(live, role));
 }
 
 /**
@@ -70,7 +82,10 @@ export function stateHelp(live, role, delayMinutes = 0) {
             if (role === 'diverged') return 'Offline, so nothing can write to this old copy. Reinitialize it to make it a secondary again.';
             return 'Offline: nobody can use this copy. To bring it back, run ALTER DATABASE … SET ONLINE on that server.';
         case 'RECOVERING':
-            return 'Starting up: SQL Server is bringing the database online. This usually takes a moment.';
+            return (
+                'Starting up: SQL Server is bringing the database online. This usually takes a moment, and happens each time a database with AUTO_CLOSE on (the default on Express) is used after a quiet spell. ' +
+                'If it lasts more than a minute, Mostly-On raises an alert.'
+            );
         case 'RECOVERY_PENDING':
             return 'SQL Server cannot start the database, often because a data or log file is missing or cannot be opened. Check the SQL Server error log.';
         case 'SUSPECT':
@@ -85,7 +100,7 @@ export function stateHelp(live, role, delayMinutes = 0) {
 /** stateBadge() with its meaning as a tooltip. */
 export function stateTipBadge(live, role, delayMinutes = 0) {
     if (!live) return tipBadge('unknown', '', stateHelp(live, role, delayMinutes));
-    return tipBadge(stateText(live, role), stateExpected(live, role) ? 'ok' : 'err', stateHelp(live, role, delayMinutes));
+    return tipBadge(stateText(live, role), stateKind(live, role), stateHelp(live, role, delayMinutes));
 }
 
 /** Age badge for a last-backup timestamp against an expected interval (minutes; none expected: no colour). */
@@ -438,8 +453,12 @@ export function dbHealth(d, alerts, thresholdMinutes, servers = []) {
         reasons.push(text);
         if (!disk) onlyDisk = false;
     };
+    // Starting up counts only once it lasts: then its db_state alert is active (after the alert debounce).
+    const stateAlert = alerts.some((a) => a.database_id === d.id && a.kind === 'db_state' && a.server_id === d.primary?.server_id);
     if (!d.primary) flag(2, 'no primary');
-    else if (d.primary.live && (d.primary.live.state !== 'ONLINE' || d.primary.live.isInStandby)) flag(2, `primary is ${stateText(d.primary.live, 'primary')}`);
+    else if (d.primary.live && (d.primary.live.state !== 'ONLINE' || d.primary.live.isInStandby)) {
+        if (!startingUp(d.primary.live, 'primary') || stateAlert) flag(2, `primary is ${stateText(d.primary.live, 'primary')}`);
+    }
     // Its server answers, but the database is not there (dropped or renamed). Not during a failover or reinitialize.
     else if (!d.primary.live && d.primary.reachable && !d.busy.includes('exclusive')) flag(2, `not found on ${d.primary.server_name}`);
     // A log-shipped database out of FULL recovery gets no log backups (an alert says what to do).
@@ -521,6 +540,10 @@ export function overviewView() {
 
     // Servers whose "Not managed" list is open, so a live re-render keeps it open.
     const openLists = new Set();
+    // Point-in-time copies shown as being restored: operation id -> { step: its label when loaded },
+    // and the line that shows the step's progress.
+    const restoreOps = new Map();
+    const progressLines = new Map();
 
     async function load() {
         const mine = ++loads;
@@ -532,6 +555,7 @@ export function overviewView() {
             get('/api/servers'),
         ]);
         if (mine !== loads) return; // a newer load started meanwhile: its data is fresher
+        progressLines.clear();
         clear(alertsBox).append(...[activeAlertsCallout(alerts)].filter((x) => x !== null));
         const threshold = settings['alerts.lag_threshold_minutes'];
         const health = new Map(dbs.map((d) => [d.id, dbHealth(d, alerts, threshold, servers)]));
@@ -542,11 +566,19 @@ export function overviewView() {
         const groups = new Map();
         const groupFor = (id, name) => {
             const key = id ?? 'none';
-            if (!groups.has(key)) groups.set(key, { key, id, name, server: servers.find((s) => s.id === id) ?? null, servers, managed: [], unmanaged: [] });
+            if (!groups.has(key)) groups.set(key, { key, id, name, server: servers.find((s) => s.id === id) ?? null, servers, managed: [], unmanaged: [], copies: [] });
             return groups.get(key);
         };
         for (const d of dbs) groupFor(d.primary?.server_id ?? null, d.primary?.server_name).managed.push({ managed: true, ...d, server_name: d.server_name ?? d.primary?.server_name });
         for (const d of discovered) groupFor(d.server_id, d.server_name).unmanaged.push({ managed: false, ...d, backupHealth: unmanagedHealth(d) });
+        // Point-in-time copies being restored: not online yet, so not among the databases found there.
+        restoreOps.clear();
+        for (const s of servers) {
+            for (const c of s.restoring_copies ?? []) {
+                groupFor(s.id, s.name).copies.push({ managed: false, copy: true, ...c, server_id: s.id, server_name: s.name });
+                restoreOps.set(c.operation_id, { step: c.step?.label ?? null });
+            }
+        }
         // System databases after the others.
         const order = (a, b) => Number(!!a.system) - Number(!!b.system) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
         const sorted = [...groups.values()].sort((a, b) => (a.id == null ? -1 : b.id == null ? 1 : (a.name ?? '').localeCompare(b.name ?? '', undefined, { sensitivity: 'base' })));
@@ -554,10 +586,12 @@ export function overviewView() {
         clear(listBox).append(
             dataTable({
                 caption: 'Databases',
-                groups: sorted.map((g) => ({ header: groupHeader(g), rows: g.managed.sort(order), more: notManaged(g, g.unmanaged.sort(order)) })),
+                groups: sorted.map((g) => ({ header: groupHeader(g), rows: [...g.managed.sort(order), ...g.copies], more: notManaged(g, g.unmanaged.sort(order)) })),
                 empty: 'No databases found on your servers yet. Register a server (Servers page).',
                 rowClass: (d) =>
-                    !d.managed
+                    d.copy
+                        ? null
+                        : !d.managed
                         ? ['row-unmanaged', d.backupHealth && `row-${d.backupHealth.kind}`].filter(Boolean).join(' ')
                         : health.get(d.id).kind !== 'ok'
                           ? `row-${health.get(d.id).kind}`
@@ -567,6 +601,7 @@ export function overviewView() {
                     {
                         label: 'Health',
                         cell: (d) => {
+                            if (d.copy) return copyHealthCell(d);
                             if (!d.managed) {
                                 // Only when backups are missing: Mostly-On does not look after it, so it is never "healthy".
                                 // Marked "Does not need backup": a neutral chip, so the decision stays in sight.
@@ -617,7 +652,7 @@ export function overviewView() {
                     ...['FULL', 'DIFF', 'LOG'].map((t) => ({
                         label: `Last ${t}`,
                         className: 'col-age',
-                        cell: (d) => (d.managed ? withActivity(lastBackupBadge(d, t), d.busy.includes(t.toLowerCase()) && 'backup', `A ${t} backup is running now`) : unmanagedBackupBadge(d, t)),
+                        cell: (d) => (d.copy ? null : d.managed ? withActivity(lastBackupBadge(d, t), d.busy.includes(t.toLowerCase()) && 'backup', `A ${t} backup is running now`) : unmanagedBackupBadge(d, t)),
                     })),
                     {
                         label: 'Last TEST',
@@ -627,6 +662,32 @@ export function overviewView() {
                 ],
             }),
         );
+    }
+
+    /**
+     * The Health cell of a point-in-time copy being restored: what it is, and the
+     * step it is at, with the step's progress (kept current from the operation's
+     * live updates, without reloading the page).
+     */
+    function copyHealthCell(c) {
+        const source = c.source_name ? h('a', { href: `#/databases/${c.source_id}` }, c.source_name) : 'a database';
+        const help = [
+            `${c.name} is being restored on ${c.server_name}: a copy of `,
+            c.source_name ?? 'a database',
+            ' as it was at ',
+            timeTag(c.at),
+            `. It was started ${c.created_by ? `by ${c.created_by} ` : ''}`,
+            timeTag(c.started_at),
+            '. Nobody can use it until the restore has finished. Mostly-On does not manage the copy, and lists it under "Not managed" once it is online.',
+        ];
+        const detail = h('p.running', c.step?.detail ?? '');
+        progressLines.set(c.operation_id, detail);
+        return [
+            withActivity(tipBadge('being restored', '', help), 'restore', `${c.server_name} is restoring ${c.name} now`),
+            h('p.running', 'Copy of ', source, ' as it was at ', timeTag(c.at), '. ', h('a', { href: '#/activity' }, 'Details in Activity')),
+            c.step ? h('p.running', `Step ${c.step.number} of ${c.step.count}: ${c.step.label}`) : null,
+            detail,
+        ];
     }
 
     /** A server's name (a link to its page), its patch level, and why it needs attention, if it does. */
@@ -679,6 +740,10 @@ export function overviewView() {
 
     /** Manage control, name (a link for managed databases) and, if the control cannot be used, why. */
     function nameCell(d) {
+        if (d.copy) {
+            const sw = manageControl({ state: 'off', who: `${d.name} on ${d.server_name}`, reason: `${d.name} is still being restored. Once it is online, Mostly-On can manage it.` });
+            return h('div.db-name', sw, h('span', d.name));
+        }
         const sw = d.managed
             ? manageControl({
                   state: d.replicas.some((r) => r.role !== 'primary') ? 'shipped' : 'local',
@@ -835,9 +900,20 @@ export function overviewView() {
             await load();
         },
         onEvent(evt) {
+            // A point-in-time copy: started or finished (reload), at a new step (reload), or progress within one (its line only).
+            if (evt.type === 'operation.updated' && evt.payload.type === 'pitr_copy') {
+                const p = evt.payload;
+                const seen = restoreOps.get(p.id);
+                const step = p.steps?.find((st) => st.name === p.currentStep);
+                if (seen && p.status === 'running' && step?.label === seen.step) {
+                    const line = progressLines.get(p.id);
+                    if (line) line.textContent = step.detail ?? '';
+                    return;
+                }
+                if (!seen && p.status !== 'running') return; // not shown, and not starting
+            } else if (!['database.changed', 'replica.changed', 'backup.started', 'backup.finished', 'backup.failed', 'discovery.changed', 'server.health', 'foreign.detected', 'alert.changed'].includes(evt.type)) return;
             // backup.started: the backup's icon shows at once. A restore's icon goes with the
             // replica.changed sent when its pass is over.
-            if (!['database.changed', 'replica.changed', 'backup.started', 'backup.finished', 'backup.failed', 'discovery.changed', 'server.health', 'foreign.detected', 'alert.changed'].includes(evt.type)) return;
             // One reload 400 ms after the first event of a burst. Not pushed back by each new one, so a
             // steady stream of events (backups starting one after another) cannot hold it off.
             if (timer) return;

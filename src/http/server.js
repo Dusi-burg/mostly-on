@@ -6,6 +6,7 @@ import { sessionFromRequest, isSafeMethod, originAllowed, csrfValid } from './au
 import { log } from '../log.js';
 
 const MAX_BODY = 1024 * 1024;
+const SLOW_REQUEST_MS = 2000;
 
 const SECURITY_HEADERS = {
     'X-Content-Type-Options': 'nosniff',
@@ -109,9 +110,10 @@ export function createHttpServer(cfg, registerRoutes) {
             };
             const result = await route.handler(ctx);
             if (!ctx.handled) sendJson(res, ctx.status || 200, result ?? { ok: true }, ctx.headers);
-            if (route.method !== 'GET') {
-                log.debug('API request', { method: req.method, path: pathname, ms: Date.now() - started });
-            }
+            const ms = Date.now() - started;
+            // A slow answer makes the dashboard wait: worth a line, to find out why (stall-watch.js says when the whole controller was blocked).
+            if (ms >= SLOW_REQUEST_MS && !ctx.handled) log.warn('Slow API request', { method: req.method, path: pathname, ms });
+            else if (route.method !== 'GET') log.debug('API request', { method: req.method, path: pathname, ms });
         } catch (err) {
             const status = err.status && Number.isInteger(err.status) ? err.status : 500;
             if (status >= 500) log.error('API request failed', { method: req.method, path: pathname, err });

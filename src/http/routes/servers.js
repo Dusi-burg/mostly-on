@@ -49,6 +49,31 @@ export function removeBlocker(id) {
     return null;
 }
 
+/**
+ * Point-in-time copies being restored onto a server right now. They are not
+ * among its databases on the Overview until they are online (discovery lists
+ * only ONLINE ones), so it shows these instead: the copy's name, the database
+ * it is a copy of, the point in time, and the step it is at.
+ */
+export function copiesBeingRestored(serverId, unfinished = ops.unfinished()) {
+    return unfinished
+        .filter((op) => op.type === 'pitr_copy' && op.params?.targetServerId === serverId)
+        .map((op) => {
+            const i = op.steps.findIndex((st) => st.name === op.current_step);
+            const step = op.steps[i];
+            return {
+                name: op.params.newName,
+                operation_id: op.id,
+                source_id: op.database_id,
+                source_name: databases.get(op.database_id)?.name ?? null,
+                at: op.params.at,
+                started_at: op.created_at,
+                created_by: op.created_by,
+                step: step ? { number: i + 1, count: op.steps.length, label: step.label, detail: step.detail ?? null } : null,
+            };
+        });
+}
+
 /** A server as the API returns it: its row, its last health check, and the backup share's free space. Exported for tests. */
 export function withHealth(s) {
     const h = health.getHealth(s.id);
@@ -56,6 +81,7 @@ export function withHealth(s) {
         ...s,
         remove_blocker: s.removed_at ? null : removeBlocker(s.id),
         work: slotStatus(s.id), // backups and restores: the limit, running now, waiting
+        restoring_copies: copiesBeingRestored(s.id),
         health: h
             ? {
                   ok: h.ok,
